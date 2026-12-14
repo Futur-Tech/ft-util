@@ -37,6 +37,71 @@ Note: comments on the same lines of a variable set in a target conf will be kept
 
 Functions to help in the deployement of Docker containers.
 
+Functions ending with `_noexit` return the error code to the caller, so an unattended script (cron job) can react, for example with a rollback. The same functions without `_noexit` call `exit` on failure, this is what deploy scripts use.
+
+The compose arguments are always `"/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]`. Several files can be given separated with a comma. Paths with spaces are not supported.
+
+Available functions:
+
+- `run_docker_cmd "<cmd>"` or `run_docker_cmd <cmd> <arg1> <arg2> ...`  
+  Run a docker command and keep its return code. The output of the command is not printed, it is logged: at `debug` on success, at `err` on failure. With several arguments, spaces inside an argument are kept.
+
+- `docker-compose_arg <compose args>`  
+  Print the `--file`, `--env-file` and `--profile` options for `docker compose`.
+
+- `docker-compose_configcheck <compose args>`  
+  Check the compose configuration; exit on failure.
+
+- `docker-compose_configcheck_noexit <compose args>`  
+  Same as `docker-compose_configcheck` but returns the error code.
+
+- `docker-compose_pull <compose args>`  
+  Pull the images; returns the error code.
+
+- `docker-compose_up <compose args>`  
+  Create or recreate the containers; exit on failure.
+
+- `docker-compose_up_noexit <compose args>`  
+  Same as `docker-compose_up` but returns the error code.
+
+- `docker-compose_down <compose args>`  
+  Stop and remove the containers; returns the error code.
+
+- `docker-compose_prune_img <compose args>`  
+  Remove the images that no container uses (running or stopped) and whose name is the name of an image of the compose config; exit on failure.  
+  Only the last part of the image name is compared: with `ghcr.io/x/foo` in the config, an unused `docker.io/y/foo` is removed too, whatever its tag.
+
+- `docker-compose_prune_img_noexit <compose args>`  
+  Same as `docker-compose_prune_img` but returns the error code.
+
+- `docker_container_wait_healthy <container> [timeout_seconds]`  
+  Wait until the container is healthy. Progress dots are only printed on a terminal.  
+  Without timeout: waits forever, whatever the state of the container (to use only when an admin follows the deployment).  
+  With timeout: returns 0 when healthy. Logs the reason and returns 1 when the container is unhealthy, not running, missing, without healthcheck, or still not healthy after the timeout. Returns 2 when the timeout is not a number.
+
+- `docker_container_image_id <container>`  
+  Print the full ID of the image the container runs, nothing if the container does not exist.
+
+- `docker_image_label <image> <label>`  
+  Print a label of a local image, nothing if the label or the image does not exist.
+
+- `docker_image_rm_if_unused <image_id>`  
+  Remove one image only when no container (running or stopped) uses it, without force. Otherwise log a warning and return non-zero.
+
+- `docker_image_ids_in_use`  
+  Print the full ID of every image used by a container (running or stopped).
+
+- `verify_docker_local_volumes <project_name> <project_path>`  
+  Check that the volumes of a compose project are bound to a local path.
+
+Example for an unattended script:
+
+    if docker-compose_up_noexit "${dc_file}" "${dc_env}" && docker_container_wait_healthy "${container}" 900; then
+        docker_image_rm_if_unused "${old_image_id}"
+    else
+        # roll back here
+    fi
+
 > Script dependency:
 > - ft_util_log
 

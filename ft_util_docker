@@ -1,127 +1,346 @@
 #!/usr/bin/env bash
 
-# Simple function to run and log docker commands
+# Functions to help in the deployment of Docker containers.
+# The list of functions and their return codes is in README.md.
+#
+# Functions ending with _noexit return the error code to the caller.
+# The same functions without _noexit call `exit` on failure (historic behaviour, used by deploy scripts).
+
+# Run and log a docker command. The return code of the command is kept.
+# The output of the command (stdout and stderr) is not printed, it is logged:
+# at "debug" when the command succeeds, at "err" when it fails.
+# So the reason of a failure is in the log even when the script runs from cron with >/dev/null 2>&1.
+#
+# run_docker_cmd "docker image rm my_image"       (one string, split on spaces, as before)
+# run_docker_cmd docker image rm "${image_id}"    (several arguments, spaces inside an argument are kept)
 function run_docker_cmd() {
-    local cmd="$1"
-    $S_LOG -s debug -d "$S_NAME" -d "docker_cmd" "$cmd"
-    $cmd
-    local exit_code=$?
-    $S_LOG -s ${exit_code} -d "$S_NAME" "[${cmd}] returned EXIT_CODE=${exit_code}"
+    local cmd_str output exit_code
+    local -a cmd
+    if [ $# -eq 1 ]; then
+        # Historic call with a single string: split on purpose, exactly as the former unquoted $cmd
+        # shellcheck disable=SC2206
+        cmd=($1)
+        cmd_str="$1"
+    else
+        cmd=("$@")
+        cmd_str="$*"
+    fi
+    $S_LOG -s debug -d "$S_NAME" -d "docker_cmd" "$cmd_str"
+    output=$("${cmd[@]}" 2>&1)
+    exit_code=$?
+    if [ -n "$output" ]; then
+        if [ $exit_code -eq 0 ]; then
+            $S_LOG -s debug -d "$S_NAME|docker_cmd" -i <<<"$output"
+        else
+            $S_LOG -s err -d "$S_NAME|docker_cmd" -i <<<"$output"
+        fi
+    fi
+    $S_LOG -s ${exit_code} -d "$S_NAME" "[${cmd_str}] returned EXIT_CODE=${exit_code}"
     return $exit_code
 }
 export -f run_docker_cmd
 
 # Generate arguments for docker compose command
 # docker-compose_arg "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
+# Several files, env files or profiles can be given separated with a comma.
+# The result is meant to be used unquoted: $(docker-compose_arg ...). Paths with spaces are not supported.
 function docker-compose_arg() {
+    local arg_str="" i
+    # shellcheck disable=SC2086 # split on purpose
     for i in $(echo ${1} | tr "," "\n"); do arg_str+=" --file ${i}"; done
+    # shellcheck disable=SC2086 # split on purpose
     [ -n "${2}" ] && for i in $(echo ${2} | tr "," "\n"); do arg_str+=" --env-file ${i}"; done
+    # shellcheck disable=SC2086 # split on purpose
     [ -n "${3}" ] && for i in $(echo ${3} | tr "," "\n"); do arg_str+=" --profile ${i}"; done
     echo "${arg_str}"
 }
 export -f docker-compose_arg
 
-# docker-compose_configcheck "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
-function docker-compose_configcheck() {
-    local docker_cmd="docker compose $(docker-compose_arg ${1} ${2} ${3}) config --quiet"
+# In the docker-compose_* functions below, ${1} ${2} ${3} and $(docker-compose_arg ...) are unquoted
+# on purpose: this is how they always worked, and callers rely on it. Consequences:
+# - an empty argument is dropped, so the next one takes its place (no profile without an env file),
+# - paths with spaces are not supported.
+
+# Check the docker compose configuration. Return the error code on failure.
+# docker-compose_configcheck_noexit "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
+function docker-compose_configcheck_noexit() {
+    local docker_cmd exit_code
+    # shellcheck disable=SC2046,SC2086 # see the note above
+    docker_cmd="docker compose $(docker-compose_arg ${1} ${2} ${3}) config --quiet"
     $S_LOG -s debug -d "$S_NAME" -d "docker_cmd" "$docker_cmd"
     $docker_cmd 2>&1 | $S_LOG -s warn -d "$S_NAME|$1" -i
-    local exit_code=${PIPESTATUS[0]}
-    $S_LOG -s ${exit_code} -d "$S_NAME" "[${docker_cmd}] returned EXIT_CODE=${exit_code}"
-    [ $exit_code -ne 0 ] && exit $exit_code
+    exit_code=${PIPESTATUS[0]}
+    $S_LOG -s "${exit_code}" -d "$S_NAME" "[${docker_cmd}] returned EXIT_CODE=${exit_code}"
+    return "$exit_code"
+}
+export -f docker-compose_configcheck_noexit
+
+# Check the docker compose configuration. Exit on failure.
+# docker-compose_configcheck "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
+function docker-compose_configcheck() {
+    docker-compose_configcheck_noexit "$@" || exit
 }
 export -f docker-compose_configcheck
 
-# Remove old images which repo are used in docker compose config
-# docker-compose_prune_img "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
+# Print the full ID (sha256:...) of every image used by a container, running or stopped. One per line.
+# Return non-zero when the containers cannot be listed.
+# docker_image_ids_in_use
+function docker_image_ids_in_use() {
+    local containers
+    containers=$(docker ps --all --quiet --no-trunc) || return 1
+    if [ -n "$containers" ]; then
+        # A container removed between the two commands only makes inspect complain, the others are still printed
+        # shellcheck disable=SC2086 # one container ID per word
+        docker container inspect --format '{{.Image}}' $containers 2>/dev/null | sort -u
+    fi
+    return 0
+}
+export -f docker_image_ids_in_use
+
+# Remove old images which repo are used in docker compose config. Return the error code on failure.
+# docker-compose_prune_img_noexit "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
 # Modified script from https://stackoverflow.com/a/37133531
-function docker-compose_prune_img() {
+#
+# An image is removed when both are true:
+# - no container (running or stopped) uses it. Full image IDs are compared, so the way the image
+#   is written in the compose file (docker.io/ prefix, missing tag, digest) does not matter.
+#   The former test (name:tag or short ID shown by `docker ps`) is kept as a second protection:
+#   an image is kept when one of the two tests says it is in use.
+# - its name is the name of an image of the compose config. Only the last part of the repository
+#   is compared, the registry, the namespace and the tag are ignored: with ghcr.io/x/foo in the
+#   config, an unused docker.io/y/foo is removed too.
+# Images are removed without force, in one command.
+function docker-compose_prune_img_noexit() {
+    local imgs_used imgs_used_names img_repo img_tag img_id img_id_trunc img_name conf conf_img_name img_in_conf known
+    local -a imgs_conf imgs_to_remove=()
 
-    local imgs_conf=($(docker compose $(docker-compose_arg ${1} ${2} ${3}) config --images)) # Get images list from docker compose conf
-    local imgs_used=($(docker ps --all --format '{{.Image}}' | uniq))                        # Get all the images currently in use
-    local imgs_all=($(docker images --format '{{.Repository}}:{{.Tag}}:{{.ID}}'))            # Get all the images currently available
-    local imgs_to_remove=()                                                                  # Array to collect images to be removed
+    # Get images list from docker compose conf
+    # shellcheck disable=SC2046,SC2086,SC2207 # see the note above, one image per word
+    imgs_conf=($(docker compose $(docker-compose_arg ${1} ${2} ${3}) config --images))
 
-    # Remove the unused images that are not part of imgs_conf and not currently in use
-    for img in "${imgs_all[@]}"; do
-        local img_repo=$(echo "$img" | awk -F: '{print $1}')
-        local img_name=$(echo "$img_repo" | awk -F/ '{print $(NF)}')
-        local img_tag=$(echo "$img" | awk -F: '{print $2}')
-        local img_id_trunc=$(echo "$img" | awk -F: '{print $3}')
+    # Get the ID of all the images currently in use
+    if ! imgs_used=$(docker_image_ids_in_use); then
+        $S_LOG -s err -d "$S_NAME" "Could not list the containers, no image removed"
+        return 1
+    fi
+    imgs_used_names=$(docker ps --all --format '{{.Image}}') # Images in use, as `docker ps` shows them
 
-        # Check if the image is in use
-        local img_in_use=false
-        for used in "${imgs_used[@]}"; do
-            if [[ "${img_repo}:${img_tag}" == "$used" ]] || [[ "${img_id_trunc}" == "$used" ]]; then
-                img_in_use=true
-                break
-            fi
-        done
+    # Collect the images which are part of imgs_conf and not currently in use
+    while read -r img_repo img_tag img_id; do
+        [ -n "$img_id" ] || continue
+        img_name="${img_repo##*/}"
+        img_id_trunc="${img_id#sha256:}"
+        img_id_trunc="${img_id_trunc:0:12}"
 
-        # Check if the image repository is part of the config images (ignoring tag)
-        local img_in_conf=false
+        # Check if the image is in use (by full ID, then with the former test)
+        grep --quiet --line-regexp --fixed-strings "$img_id" <<<"$imgs_used" && continue
+        grep --quiet --line-regexp --fixed-strings -e "${img_repo}:${img_tag}" -e "$img_id_trunc" <<<"$imgs_used_names" && continue
+
+        # Check if the image name is part of the config images (ignoring registry, namespace, tag and digest)
+        img_in_conf=false
         for conf in "${imgs_conf[@]}"; do
-            local conf_img_name=$(echo "$conf" | awk -F: '{print $1}' | awk -F/ '{print $(NF)}')
-            if [[ "$img_name" == "$conf_img_name" ]]; then
+            conf_img_name="${conf%%@*}"            # Without digest
+            conf_img_name="${conf_img_name##*/}"   # Last part of the repository
+            conf_img_name="${conf_img_name%%:*}"   # Without tag
+            if [ "$img_name" = "$conf_img_name" ]; then
                 img_in_conf=true
                 break
             fi
         done
+        [ "$img_in_conf" = true ] || continue
 
-        # Remove the image if repo is in conf and specific image not in use
-        [[ "$img_in_conf" == true && "$img_in_use" == false ]] && imgs_to_remove+=("$img_id_trunc")
-    done
+        # An image with several tags is listed several times
+        for known in "${imgs_to_remove[@]}"; do
+            [ "$known" = "$img_id" ] && continue 2
+        done
+        imgs_to_remove+=("$img_id")
+    done < <(docker images --no-trunc --format '{{.Repository}} {{.Tag}} {{.ID}}')
 
     # Remove all collected images in one command
     if [ ${#imgs_to_remove[@]} -gt 0 ]; then
-        run_docker_cmd "docker image rm ${imgs_to_remove[*]}" || exit
+        run_docker_cmd docker image rm "${imgs_to_remove[@]}"
     else
         $S_LOG -d "$S_NAME" "No unused images to remove."
     fi
+}
+export -f docker-compose_prune_img_noexit
+
+# Remove old images which repo are used in docker compose config. Exit on failure.
+# docker-compose_prune_img "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
+function docker-compose_prune_img() {
+    docker-compose_prune_img_noexit "$@" || exit
 }
 export -f docker-compose_prune_img
 
 # Pull new images if exist
 # docker-compose_pull "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
 function docker-compose_pull() {
+    # shellcheck disable=SC2046,SC2086 # see the note above
     run_docker_cmd "docker compose $(docker-compose_arg ${1} ${2} ${3}) pull --quiet"
 }
 export -f docker-compose_pull
 
-# If images or configuration changed, container(s) will be recreated
+# If images or configuration changed, container(s) will be recreated. Return the error code on failure,
+# so the caller can roll back.
+# docker-compose_up_noexit "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
+function docker-compose_up_noexit() {
+    # shellcheck disable=SC2046,SC2086 # see the note above
+    run_docker_cmd "docker compose $(docker-compose_arg ${1} ${2} ${3}) up --detach --always-recreate-deps --quiet-pull"
+}
+export -f docker-compose_up_noexit
+
+# If images or configuration changed, container(s) will be recreated. Exit on failure.
 # docker-compose_up "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
 function docker-compose_up() {
-    run_docker_cmd "docker compose $(docker-compose_arg ${1} ${2} ${3}) up --detach --always-recreate-deps --quiet-pull" || exit
+    docker-compose_up_noexit "$@" || exit
 }
 export -f docker-compose_up
 
 # docker-compose_down "/path/docker-compose.yml" ["/path/docker-compose.env"] ["profile1,profile2"]
 function docker-compose_down() {
+    # shellcheck disable=SC2046,SC2086 # see the note above
     run_docker_cmd "docker compose $(docker-compose_arg ${1} ${2} ${3}) down"
 
 }
 export -f docker-compose_down
 
-# docker_container_wait_healthy container_name
+# Wait until a container is healthy.
+# docker_container_wait_healthy container_name [timeout_seconds]
+#
+# Without timeout_seconds (historic behaviour, for a deployment followed by an admin):
+#   waits forever, whatever the state of the container. Always returns 0.
+#
+# With timeout_seconds (for unattended scripts), the reason of a failure is logged and the function returns:
+#   0 when the container is healthy,
+#   1 when the container is unhealthy, is not running, does not exist, has no healthcheck,
+#     or is still not healthy after timeout_seconds,
+#   2 when timeout_seconds is not a number.
+#
+# Progress dots are only printed when stdout is a terminal.
 function docker_container_wait_healthy() {
-    if [ "$(docker inspect -f {{.State.Health.Status}} $1)" != "healthy" ]; then
-        $S_LOG -d "$S_NAME" "Waiting for container $1 is started and healthy"
-        while [ "$(docker inspect -f {{.State.Health.Status}} $1)" != "healthy" ]; do
-            printf "."
-            sleep 5
-        done
-        echo
+    local container="$1" timeout="$2"
+
+    if [ -z "$timeout" ]; then
+        if [ "$(docker inspect -f '{{.State.Health.Status}}' "$container")" != "healthy" ]; then
+            $S_LOG -d "$S_NAME" "Waiting for container $container is started and healthy"
+            while [ "$(docker inspect -f '{{.State.Health.Status}}' "$container")" != "healthy" ]; do
+                if [ -t 1 ]; then printf "."; fi
+                sleep 5
+            done
+            if [ -t 1 ]; then echo; fi
+        fi
+        return 0
     fi
+
+    if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
+        $S_LOG -s err -d "$S_NAME" "docker_container_wait_healthy: timeout '$timeout' is not a number of seconds"
+        return 2
+    fi
+
+    local deadline=$((SECONDS + 10#$timeout)) status remaining exit_code waiting=false
+    while true; do
+        # State and health are read in one call. Health is empty when the container has no healthcheck.
+        status=$(docker container inspect --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container" 2>/dev/null)
+        case "$status" in
+        running/healthy)
+            exit_code=0
+            break
+            ;;
+        running/unhealthy)
+            $S_LOG -s err -d "$S_NAME" "Container $container is unhealthy"
+            exit_code=1
+            break
+            ;;
+        running/)
+            $S_LOG -s err -d "$S_NAME" "Container $container has no healthcheck, it cannot become healthy"
+            exit_code=1
+            break
+            ;;
+        running/*) ;; # starting
+        "")
+            $S_LOG -s err -d "$S_NAME" "Container $container does not exist (or docker is not reachable)"
+            exit_code=1
+            break
+            ;;
+        *)
+            $S_LOG -s err -d "$S_NAME" "Container $container is not running (state: ${status%%/*})"
+            exit_code=1
+            break
+            ;;
+        esac
+
+        remaining=$((deadline - SECONDS))
+        if [ $remaining -le 0 ]; then
+            $S_LOG -s err -d "$S_NAME" "Container $container is not healthy after $timeout seconds (health: ${status#*/})"
+            exit_code=1
+            break
+        fi
+
+        if [ "$waiting" = false ]; then
+            $S_LOG -d "$S_NAME" "Waiting for container $container to be healthy (timeout: $timeout seconds)"
+            waiting=true
+        fi
+        if [ -t 1 ]; then printf "."; fi
+        if [ $remaining -lt 5 ]; then sleep $remaining; else sleep 5; fi
+    done
+
+    if [ "$waiting" = true ] && [ -t 1 ]; then echo; fi
+    return $exit_code
 }
 export -f docker_container_wait_healthy
+
+# Print the full ID (sha256:...) of the image a container runs. Print nothing if the container does not exist.
+# docker_container_image_id container_name
+function docker_container_image_id() {
+    docker container inspect --format '{{.Image}}' "$1" 2>/dev/null
+}
+export -f docker_container_image_id
+
+# Print a label of a local image. Print nothing if the label or the image does not exist.
+# docker_image_label image label
+# docker_image_label "sha256:..." "org.opencontainers.image.version"
+function docker_image_label() {
+    local value
+    value=$(docker image inspect --format "{{ index .Config.Labels \"${2}\" }}" "$1" 2>/dev/null)
+    [ "$value" = "<no value>" ] && value=""
+    echo "$value"
+}
+export -f docker_image_label
+
+# Remove one image, only when no container (running or stopped) uses it. Never forced.
+# Return non-zero and log a warning when the image is in use, does not exist, or cannot be removed
+# (for example when it has tags in several repositories).
+# docker_image_rm_if_unused image_id
+function docker_image_rm_if_unused() {
+    local img_id imgs_used
+    img_id=$(docker image inspect --format '{{.Id}}' "$1" 2>/dev/null)
+    if [ -z "$img_id" ]; then
+        $S_LOG -s warn -d "$S_NAME" "Image $1 does not exist, not removed"
+        return 1
+    fi
+    if ! imgs_used=$(docker_image_ids_in_use); then
+        $S_LOG -s warn -d "$S_NAME" "Could not list the containers, image $1 not removed"
+        return 1
+    fi
+    if grep --quiet --line-regexp --fixed-strings "$img_id" <<<"$imgs_used"; then
+        $S_LOG -s warn -d "$S_NAME" "Image $1 is still used by a container, not removed"
+        return 1
+    fi
+    if ! run_docker_cmd docker image rm "$1"; then
+        $S_LOG -s warn -d "$S_NAME" "Image $1 could not be removed"
+        return 1
+    fi
+}
+export -f docker_image_rm_if_unused
 
 # verify_docker_local_volumes "my_project" "/srv/project/docker-data"
 verify_docker_local_volumes() {
     local project_name=$1
     local project_path=$2
+    local inspect_output null_option
 
     # run the docker volume inspect command with filters and format
-    local inspect_output=$(docker volume ls -q --filter name=${project_name}_* | xargs docker volume inspect --format '{{json .Options}} {{.Name}}')
+    inspect_output=$(docker volume ls -q --filter "name=${project_name}_*" | xargs docker volume inspect --format '{{json .Options}} {{.Name}}')
 
     # check if output is empty or null
     if [ -z "$inspect_output" ]; then
@@ -130,7 +349,7 @@ verify_docker_local_volumes() {
     fi
 
     # check if any options are null and throw error if found
-    local null_option=$(echo "$inspect_output" | grep "null" | awk '{print $2}')
+    null_option=$(echo "$inspect_output" | grep "null" | awk '{print $2}')
     if [ -n "$null_option" ]; then
         $S_LOG -s err -d "$S_NAME" "Options null for volume $null_option"
         $S_LOG -s err -d "$S_NAME" "This means that the local volume have NOT been binded to $project_path"
